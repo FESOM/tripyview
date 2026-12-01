@@ -3182,7 +3182,8 @@ def compute_optimal_chunks(path, client=None, varname=None, opti_dim='h',
             info = client.scheduler_info()
             mem_limits = [w["memory_limit"] for w in info["workers"].values()]
             worker_memory_bytes = min(mem_limits)
-        except:
+        except Exception as e:
+            print(f'WARNING: client worker memory could not be accessed ({type(e).__name__}: {e}). Try restarting the dask client or kernel. Otherwise chunk size optimization will assume you have the entire compute node for yourself.')
             worker_memory_bytes = psutil.virtual_memory().total
     else:
         worker_memory_bytes = psutil.virtual_memory().total
