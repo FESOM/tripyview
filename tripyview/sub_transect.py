@@ -268,10 +268,17 @@ def do_analyse_transects(input_transect     ,
                                                         #mesh.n_y[transect['path_ni']].sum(axis=1)/3.0,
                                                         #transect['path_dx'], transect['path_dy'])
             
-            transect['path_dx'], transect['path_dy'] = vec_r2g(mesh.abg, 
-                                                        mesh.n_x[transect['path_cut_ni']].sum(axis=1)/2.0, 
+            # mid point of the cut edge as rotation position: longitude mean
+            # across the dateline (plain mean of 179.4 and -179.8 would give ~0
+            # and rotate the segment vector at the wrong position)
+            aux_lon0 = mesh.n_x[transect['path_cut_ni'][:,0]]
+            aux_dlon = (mesh.n_x[transect['path_cut_ni'][:,1]] - aux_lon0 + 180.0) % 360.0 - 180.0
+            aux_lonm = (aux_lon0 + aux_dlon/2.0 + 180.0) % 360.0 - 180.0
+            transect['path_dx'], transect['path_dy'] = vec_r2g(mesh.abg,
+                                                        aux_lonm,
                                                         mesh.n_y[transect['path_cut_ni']].sum(axis=1)/2.0,
                                                         transect['path_dx'], transect['path_dy'])
+            del(aux_lon0, aux_dlon, aux_lonm)
             
         #_______________________________________________________________________    
         # rotate path_dx and path_dy from rot --> geo coordinates
@@ -1130,6 +1137,86 @@ def _do_insert_landpts(transect, edge_tri):
 
 #
 #
+#_______________________________________________________________________________
+def _do_bin_transect_flux(transect, transp, bin_dist):
+    """
+    --> sum the fluxes of the transport path segments into equal bins along the path
+    
+        path : o--x--o--x--o--x--o--x--o--x--o      o: element centroid, x: edge mid point
+        bins : |<------ bin 1 ------>|<------ bin 2 ------>|
+               flux(bin) = sum of the exact fluxes of all segments whose mid point 
+               lies inside the bin --> section integral unchanged
+    
+    Parameters:
+    
+        :transect:  transect dictionary from do_analyse_transects 
+        
+        :transp:    np.array or dask array [..., npts], flux per path segment, the
+                    last dimension must be the path segments; NaN = no ocean 
+                    (bottom topography or inserted land points)
+        
+        :bin_dist:  float, requested bin width along the transport path [km], the 
+                    actual width is adapted so that an integer number of bins 
+                    covers the whole path. 'auto': two times the mean distance
+                    between the crossed edges along the path (each crossed edge
+                    contributes two path segments)
+    
+    Returns:
+    
+        :transp_b:  array [..., nbin], summed flux per bin, NaN where the bin has 
+                    no ocean segment
+        
+        :lon, lat:  np.array [nbin], position of the bin centres on the path [deg]
+        
+        :dst:       np.array [nbin], distance of the bin centres from the path start [km]
+        
+        :bin_edges: np.array [nbin+1], bin edges along the path [km]
+    
+    ____________________________________________________________________________
+    """
+    #___________________________________________________________________________
+    # great circle distance of the path points from the path start [km]
+    Rearth   = 6367.5  # [km] same as in _do_compute_distance_from_startpoint
+    path_xy  = np.asarray(transect['path_xy'])
+    x, y, z  = grid_cart3d(path_xy[:,0], path_xy[:,1], is_deg=True)
+    aux      = x[:-1]*x[1:] + y[:-1]*y[1:] + z[:-1]*z[1:]
+    aux[aux>=1.0] = 1.0
+    path_s   = np.hstack([0.0, np.cumsum(np.arccos(aux)*Rearth)])
+    seg_s    = 0.5*(path_s[:-1]+path_s[1:])            # segment mid points
+    del(x, y, z, aux)
+    
+    #___________________________________________________________________________
+    # equal bins covering the path, indicator matrix segment --> bin
+    if isinstance(bin_dist, str) and bin_dist=='auto':
+        nedge    = max(1, np.sum(np.isfinite(np.asarray(transect['path_dx'], dtype=float)))/2)
+        bin_dist = 2.0*path_s[-1]/nedge
+    nbin      = max(1, int(np.round(path_s[-1]/bin_dist)))
+    bin_edges = np.linspace(0.0, path_s[-1], nbin+1)
+    seg_ib    = np.clip(np.searchsorted(bin_edges, seg_s, side='right')-1, 0, nbin-1)
+    W         = np.zeros((seg_s.size, nbin))
+    W[np.arange(seg_s.size), seg_ib] = 1.0
+    
+    #___________________________________________________________________________
+    # NaN-aware sum over the segments of each bin (works for numpy and dask)
+    is_val    = ~np.isnan(transp)
+    transp_b  = np.where(is_val, transp, 0.0) @ W
+    nval      = is_val.astype('float32') @ W
+    transp_b  = np.where(nval>0, transp_b, np.nan)
+    
+    #___________________________________________________________________________
+    # bin centre positions on the path (unwrap longitude across the dateline)
+    dst       = 0.5*(bin_edges[:-1]+bin_edges[1:])
+    path_lon  = np.rad2deg(np.unwrap(np.deg2rad(path_xy[:,0])))
+    lon       = np.interp(dst, path_s, path_lon)
+    lon       = (lon+180.0)%360.0-180.0
+    lat       = np.interp(dst, path_s, path_xy[:,1])
+    
+    #___________________________________________________________________________
+    return(transp_b, lon, lat, dst, bin_edges)
+
+
+#
+#
 #_______________________________________________________________________________    
 def _do_compute_distance_from_startpoint(transect):
     # build distance from start point for transport path [km]
@@ -1167,8 +1254,9 @@ def calc_transect_Xtransp(mesh,
                           do_tarithm     = None , 
                           do_transectattr= False, 
                           do_rot         = False, 
-                          do_nveccs      = True , 
-                          do_info        = True , 
+                          do_nveccs      = False,  # exact, volume conserving flux (default True until 2026-12, see BUGREPORT #55)
+                          do_bin         = None ,
+                          do_info        = True ,
                           client         = None):
     """
     --> Compute fesom2 modell accurate transport through defined transect
@@ -1195,14 +1283,37 @@ def calc_transect_Xtransp(mesh,
         
         :do_rot:        bool, (default=True), do rotation of velocities from rotated
                         to geo coordinates
-        
+
+        :do_nveccs:     bool, (default=False), True: straight-line variant, project
+                        the velocity on the metric normal of the transect line and
+                        weight with the projection of each path segment on the line
+                        direction. Identical to False in a uniform field, but NOT
+                        volume conserving (drops the flux through the zigzag faces
+                        of the path where u,v vary). (Before 2026-12 True used the
+                        normal in degree space and absolute segment lengths, which
+                        was wrong on oblique sections, BUGREPORT #55.)
+                        False: exact flux u*(-dy)+v*dx through every path segment,
+                        identical to the discrete flux of the FESOM2 continuity
+                        equation (volume conserving, but noisy per segment)
+
+        :do_bin:        float or 'auto', (default=None), bin width [km] along the
+                        transport path ('auto': two times the mean distance between
+                        the crossed edges, adapts to the mesh resolution). If set, the exact segment fluxes (do_nveccs is then
+                        ignored) are summed into equal bins along the path. This
+                        removes the segment-to-segment noise of the zigzag path
+                        in depth sections while the section integral stays exact.
+                        The actual bin width is adapted so that an integer number
+                        of bins covers the path (stored in attribute 'bin_width_km').
+                        A width of 2-3 local edge lengths is usually sufficient.
+
         :do_info:       bool, (default=True), write info
-    
+
     Return:
-    
-        :data:          list with returned xarray dataset object that contain volume 
+
+        :data:          list with returned xarray dataset object that contain volume
                         transport through every section of the transport path
-    
+                        (or through every bin along the path if do_bin is set)
+
     ____________________________________________________________________________
     """
     #___________________________________________________________________________
@@ -1368,9 +1479,30 @@ def calc_transect_Xtransp(mesh,
         
         #_______________________________________________________________________
         # multiple u*dy and v*(-dx) --> vec_v * vec_n
-        if do_nveccs: 
-            nvecx, nvecy= transect['path_nvec_cs'][:,0], transect['path_nvec_cs'][:,1]
-            dx, dy      = np.abs(transect['path_dx'])*nvecy, np.abs(transect['path_dy'])*nvecx
+        # binning (do_bin) only makes sense with the exact, volume conserving
+        # segment flux --> do_nveccs is ignored then
+        if do_nveccs and do_bin is None:
+            # straight-line variant: velocity projected on the metric normal n of
+            # the transect line, weighted with the projection of the path segment
+            # ds_k on the line direction e (both local at the segment latitude,
+            # the transect line is straight in lon/lat):
+            #
+            #   e_k    = (e_lon*cos(lat_k), e_lat)/|.|    n_k = (-e_k_y, e_k_x)
+            #   flux_k = (u*n_k_x + v*n_k_y) * (ds_k . e_k)
+            #
+            # invariant to the sign of e, i.e. same sign convention as the exact
+            # flux (do_nveccs=False), and identical to it in a uniform field.
+            # Still NOT volume conserving: drops the flux through the zigzag faces
+            # of the path where u,v vary (use do_nveccs=False or do_bin).
+            # (until 2026-12: |path_dx|*n_y, |path_dy|*n_x with n in degree space
+            #  --> wrong on oblique sections, see BUGREPORT #55)
+            pxy         = np.asarray(transect['path_xy'], dtype=float)
+            coslat      = np.cos(np.deg2rad(0.5*(pxy[:-1,1]+pxy[1:,1])))
+            evecx, evecy= transect['path_evec_cs'][:,0]*coslat, transect['path_evec_cs'][:,1]
+            evecn       = np.sqrt(evecx**2 + evecy**2)
+            evecx, evecy= evecx/evecn, evecy/evecn
+            ds_e        = transect['path_dx']*evecx + transect['path_dy']*evecy
+            dx, dy      = ds_e*evecx, -ds_e*evecy
         else:
             dx, dy      = transect['path_dx'], -transect['path_dy']    
         if isinstance(dx, da.Array): dx = dx.compute()
@@ -1428,6 +1560,17 @@ def calc_transect_Xtransp(mesh,
         #lon = transect['path_xy'][:-1,0] + (transect['path_xy'][1:,0]-transect['path_xy'][:-1,0])/2
         #lat = transect['path_xy'][:-1,1] + (transect['path_xy'][1:,1]-transect['path_xy'][:-1,1])/2
         dst = transect['path_dist']
+
+        #_______________________________________________________________________
+        # optional: sum the exact segment fluxes into equal bins along the path,
+        # lon, lat, dst then refer to the bin centres
+        # (aux_attr is a reference to the input attributes --> remove a stale
+        # bin width of an earlier binned call)
+        aux_attr.pop('bin_width_km', None)
+        if do_bin is not None:
+            aux_transp, lon, lat, dst, bin_edges = _do_bin_transect_flux(transect, aux_transp, do_bin)
+            aux_attr['bin_width_km'] = float(bin_edges[1]-bin_edges[0])
+            if do_info: print(' --> sum segment fluxes into {:d} bins of {:3.1f} km along the path'.format(dst.size, bin_edges[1]-bin_edges[0]))
         
         #_______________________________________________________________________
         # define dimensions
@@ -1438,7 +1581,7 @@ def calc_transect_Xtransp(mesh,
             list_dimname['depth'], list_dimsize['depth'], list_dimval['depth'] = 'nz1' , mesh.zmid.size   , mesh.zmid
         elif  dimn_v=='nz': 
             list_dimname['depth'], list_dimsize['depth'], list_dimval['depth'] = 'nz'  , mesh.zlev.size   , mesh.zlev
-        list_dimname['horiz'], list_dimsize['horiz'] = 'npts', transect['path_dx'].size    
+        list_dimname['horiz'], list_dimsize['horiz'] = 'npts', dst.size    
         
         #_______________________________________________________________________
         # define variable 
@@ -1466,9 +1609,12 @@ def calc_transect_Xtransp(mesh,
         
         # add more information about the transport path
         coords['path_xy'] =  ( ['npts1','np2'], transect['path_xy'])
-        coords['path_dx'] =  (list_dimname['horiz' ], transect['path_dx'])
-        coords['path_dy'] =  (list_dimname['horiz' ], transect['path_dy'])
-        coords['path_ei'] =  (list_dimname['horiz' ], transect['path_ei'])
+        # (segment information lives on its own dimension 'nseg' when binned)
+        dimn_seg = list_dimname['horiz'] if do_bin is None else 'nseg'
+        coords['path_dx'] =  (dimn_seg, transect['path_dx'])
+        coords['path_dy'] =  (dimn_seg, transect['path_dy'])
+        coords['path_ei'] =  (dimn_seg, transect['path_ei'])
+        if do_bin is not None: coords['bin_edges'] = ('nbin1', bin_edges)
         
         #_______________________________________________________________________
         # create dataset
