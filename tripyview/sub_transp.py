@@ -2358,3 +2358,478 @@ def calc_hbarstreamf_chnk(lon_bins, lat_bins  ,
         del(chnk_dx_cut, chnk_dy_cut, chnk_u_cut, chnk_v_cut, idx_valid, lat_indices)
         
     return(binned_hstrmf.flatten())
+
+
+
+#+___COMPUTE HORIZONTAL BAROTROPIC STREAMFUNCTION BY P1 FE LEAST SQUARES_______+
+#|                                                                             |
+#+_____________________________________________________________________________+
+# Theory and method (calc_hbarstreamf_fem, _calc_hbarstreamf_fem_system)
+#
+# 1) Problem: the vertically integrated transport (U, V) [m^2/s] is, up to a
+#    small divergent part, non-divergent, so it can be written by a
+#    streamfunction psi [m^3/s]:
+#
+#        U = -dpsi/dy ,  V = dpsi/dx   <=>   grad(psi) = (V, -U) = k x (U, V)
+#
+#    The binning method (calc_hbarstreamf_dask) integrates U along meridians
+#    (cumsum in latitude) on a regular grid. Here psi is computed directly on
+#    the FESOM2 nodes instead.
+#
+# 2) Least squares: psi is approximated by continuous piecewise linear (P1)
+#    finite elements, psi_h = sum_i psi_i phi_i(x), phi_i = hat function of
+#    node i. grad(psi_h) is constant per element, (U, V) is constant per
+#    element (FESOM2 velocity lives on elements), so the misfit is minimised
+#    element by element with area weights:
+#
+#        J(psi) = sum_e A_e | grad(psi_h)_e - (V_e, -U_e) |^2  --> min
+#
+#    dJ/dpsi_i = 0 gives the normal equations (the P1 stiffness matrix, i.e.
+#    the discrete Laplacian, and a weak-form "curl" of (U, V) as RHS):
+#
+#        K psi = b ,  K_ij = sum_e A_e grad(phi_i)_e . grad(phi_j)_e
+#                     b_i  = sum_e A_e grad(phi_i)_e . (V_e, -U_e)
+#
+#    This is the weak form of  laplace(psi) = curl_z(U, V)  with the natural
+#    boundary condition  dpsi/dn = (V, -U).n = tangential transport  on every
+#    boundary. Consequences:
+#    - coasts, islands and the open cut of a regional domain need no extra
+#      condition, no island circulation integrals are needed. Along a coast
+#      with no normal flow psi comes out (nearly) constant by itself.
+#    - Helmholtz decomposition: (U, V) = k x grad(psi) + grad(chi). The
+#      divergent part grad(chi) (SSH tendency, time mean of a varying volume,
+#      zstar) is orthogonal to the fitted space and is discarded; for chi = 0
+#      on the coast its contribution to b vanishes exactly (verified with a
+#      synthetic field: |psi| < 3e-5 Sv).
+#    - an exactly rotational P1 field is recovered exactly (round-off).
+#    - K is symmetric positive semi-definite, its null space is the constant
+#      per connected piece of the domain: psi is fixed to 0 at one reference
+#      node per piece (row/column removed), then K is SPD.
+#
+# 3) Geometry on the sphere: nodes are mapped to 3D Cartesian coordinates
+#        P = R (cos(lat) cos(lon), cos(lat) sin(lon), sin(lat))
+#    and every element is treated as a flat triangle p0, p1, p2 in 3D:
+#        N = (p1-p0) x (p2-p0),  A = |N|/2,  n = N/|N|
+#        grad(phi_0) = n x (p2-p1)/2A,  grad(phi_1) = n x (p0-p2)/2A,
+#        grad(phi_2) = n x (p1-p0)/2A
+#    (gradient of the barycentric coordinate = in-plane normal of the opposite
+#    edge divided by the height). No lon/lat metric terms, no periodic
+#    boundary and no pole singularity appear, so the augmented arrays
+#    (mesh.e_ia, mesh.n_xa, ...) are not needed. (U, V) is turned into a 3D
+#    vector with the local unit vectors at the element centroid:
+#        e_E = (-sin(lon), cos(lon), 0)
+#        e_N = (-sin(lat) cos(lon), -sin(lat) sin(lon), cos(lat))
+#        (V, -U) --> V e_E - U e_N
+#    The small angle between n and the radial direction at the centroid gives
+#    a relative error O((h/R)^2) (< 1e-6 in the synthetic CORE2 test).
+#
+# 4) Numerics: K depends only on mesh, domain and reference node, so it is
+#    factorised once (sparse LU, scipy.sparse.linalg.splu) and cached; each
+#    data set or time step is then only an assembly of b (O(nelem)) plus a
+#    forward/backward substitution; time steps are solved in blocks as a 2D
+#    RHS (a long time series is loaded block by block, see nt_block). For
+#    very large meshes solver='cg' (Jacobi preconditioned CG) avoids the
+#    fill-in memory of the LU. The problem is elliptic, i.e. globally
+#    coupled: the solve cannot be split into independent horizontal chunks.
+#
+# cache of the assembled and factorised system: the matrix depends only on the
+# mesh, the domain and the reference node, not on the data
+_hbarstreamf_fem_cache = dict()
+
+def calc_hbarstreamf_fem(mesh, data,
+                         box        = None          ,
+                         ref_lonlat = [0.0, 90.0]   ,
+                         ref_coast  = False         ,
+                         solver     = 'splu'        ,
+                         cg_rtol    = 1.0e-10       ,
+                         nt_block   = 'auto'        ,
+                         block_mem  = 0.5           ,
+                         do_cache   = True          ,
+                         do_info    = True          ,):
+    """
+    --> compute the horizontal barotropic streamfunction psi [Sv] on the native
+        mesh nodes by a least-squares fit of P1 finite elements (alternative to
+        the binning approach of calc_hbarstreamf_dask, the regular lon/lat
+        output of that function is not changed)::
+
+            J(psi) = sum_e A_e | grad(psi)_e - (V_e, -U_e) |^2  --> min
+
+            K psi = b,  K_ij = sum_e A_e grad(phi_i)_e . grad(phi_j)_e
+                        b_i  = sum_e A_e grad(phi_i)_e . (V_e, -U_e)
+
+        sign convention: U = -dpsi/dy, V = dpsi/dx, i.e. an anticyclonic NH gyre
+        is a maximum and the eastward ACC gives psi(Antarctica) > psi(north),
+        the same sign as calc_hbarstreamf_dask.
+
+        - natural (Neumann) boundary conditions: coasts, islands and the cut at
+          the edge of a regional domain need no special treatment, islands get
+          their psi value from the fit. The divergent part of (U, V) (SSH
+          tendency, time mean, zstar) is discarded.
+        - the system is assembled on the sphere in 3D Cartesian coordinates
+          (radius R_earth of sub_mesh.py), no periodic boundary or pole
+          treatment is needed. (U, V) is expressed with the local east/north
+          unit vectors at the element centroid. The element area is the 3D
+          (flat triangle) area, not mesh.e_area.
+        - the free constant is removed by psi = 0 at the reference node: the
+          domain node nearest to ref_lonlat (optional: nearest coastal node).
+          The default ref_lonlat=[0, 90] corresponds to calc_hbarstreamf_dask,
+          which sets psi = 0 in the northernmost latitude bin. If the domain
+          falls apart into disconnected pieces, every further piece gets psi=0
+          at its node nearest to ref_lonlat (a warning is printed).
+        - the factorisation (scipy.sparse.linalg.splu) is cached for a given
+          mesh, domain and reference node; time steps are solved in blocks (nt_block).
+
+    Parameters:
+
+        :mesh:          fesom2 mesh object, node coordinates mesh.n_x, mesh.n_y
+                        must be geographic (load_mesh_fesom2(..., do_rot='None')
+                        for a mesh stored in geographic coordinates, which is
+                        the standard nod2d.out)
+
+        :data:          xarray dataset with the vertically integrated velocity
+                        [m^2/s] on elements in GEOGRAPHIC components, the first
+                        two data variables are taken as (U, V), e.g. from
+                        load_data_fesom2(mesh, path, vname='vec+u+v',
+                        do_zarithm='wint', do_ie2n=False, do_rot=...). Note:
+                        do_zarithm='wint' is sum_k u_k*dz_k with the NOMINAL
+                        layer thickness dz_k = |zlev[k]-zlev[k+1]| (no zstar
+                        thickness change, no partial cells); below the bottom
+                        FESOM writes _FillValue, read as NaN and skipped by
+                        the sum (skipna=True). For output that is already rotated
+                        back to geographic coordinates (global attribute
+                        FESOM_autorotate_back_to_geo=1) load with do_rot=False,
+                        otherwise with do_rot=True. Optional dimension 'time'
+                        is kept. The input may be dask chunked in any way: it
+                        is computed time block by time block (see nt_block),
+                        each block as a whole horizontal field.
+
+        :box:           None, 'global', [lonmin, lonmax, latmin, latmax] or
+                        any other region accepted by do_boxmask (polygon,
+                        shapefile). Elements whose centroid lies outside are
+                        dropped, natural BC at the cut. (default=None, all
+                        elements)
+
+        :ref_lonlat:    list, [lon, lat] of the reference point psi=0,
+                        mapped to the nearest domain node (default=[0, 90])
+
+        :ref_coast:     bool, map ref_lonlat to the nearest coastal node of the
+                        domain (node on a mesh boundary edge), so psi = 0 on
+                        that coast (default=False)
+
+        :solver:        str, 'splu' (direct, default) or 'cg' (conjugate
+                        gradient with Jacobi preconditioner, for very large
+                        meshes when splu needs too much memory)
+
+        :cg_rtol:       float, relative residual tolerance for solver='cg'
+                        (default=1e-10)
+
+        :nt_block:      int, 'auto' or None, number of time steps loaded and
+                        solved together; 'auto'/None derives it from block_mem.
+                        The result does not depend on it (default='auto')
+
+        :block_mem:     float, memory target [GB] of the float64 work arrays per
+                        time block for nt_block='auto' (default=0.5). Note: the
+                        float32 output (ntime x n2dn) is always held in memory
+
+        :do_cache:      bool, keep/reuse the factorised system (default=True)
+
+        :do_info:       bool, print info (default=True)
+
+    Returns:
+
+        :hbstreamf:     xarray dataset with variable 'hbstreamf' [Sv] on
+                        'nod2' (plus 'time' if present), NaN outside the
+                        domain, variable attributes as calc_hbarstreamf_dask
+
+    ____________________________________________________________________________
+    """
+    import scipy.sparse        as sp
+    import scipy.sparse.linalg as spl
+    ts = time.time()
+
+    #___________________________________________________________________________
+    vname_list = list(data.data_vars)
+    vnameu, vnamev = vname_list[0], vname_list[1]
+    if 'elem' not in data[vnameu].dims:
+        raise ValueError(' --> calc_hbarstreamf_fem: (U, V) must be on elements (load with do_ie2n=False)')
+    if 'nz1' in data[vnameu].dims or 'nz' in data[vnameu].dims:
+        raise ValueError(' --> calc_hbarstreamf_fem: (U, V) must be vertically integrated (do_zarithm=\'wint\')')
+
+    # save global and local variable attributes
+    gattr = data.attrs.copy()
+    vattr = data[vnameu].attrs.copy()
+    do_time = 'time' in data[vnameu].dims
+
+    #___________________________________________________________________________
+    # element/domain geometry and factorised system (cached)
+    sysm = _calc_hbarstreamf_fem_system(mesh, box, ref_lonlat, ref_coast, solver, do_cache, do_info)
+
+    #___________________________________________________________________________
+    # time blocks: (U, V) is loaded, assembled and solved block by block, so a
+    # long time series never has to be in memory as a whole (only the float32
+    # output psi). The block size follows a memory target per block for the
+    # float64 work arrays U, V (domain elements) and rhs, x (domain nodes):
+    #
+    #   time : [ block 0 ][ block 1 ] ... [ block n ]
+    #             |  .isel(time=block).values  --> dask computes this block
+    #             |  rhs = assemble(U, V)       --> numpy, O(nelem)
+    #             |  x   = LU.solve(rhs)        --> cached factorisation
+    #             v  psi[block, nodes] = x
+    #
+    # The columns of the RHS are solved independently, so the result does not
+    # depend on the block size.
+    ntime = data.sizes['time'] if do_time else 1
+    nnod, nelm = sysm['nodes'].size, int(sysm['EM'].sum())
+    if nt_block is None or nt_block == 'auto':
+        nt_block = int(max(1, (block_mem*1024**3) // (8*(2*nelm + 2*nnod))))
+    nt_block = int(min(max(1, nt_block), ntime))
+    nblock   = int(np.ceil(ntime/nt_block))
+    if do_info and nblock > 1: print(f' --> solve {ntime} time steps in {nblock} blocks of <= {nt_block}')
+
+    inSv = 1.0e-6
+    psi  = np.full((ntime, mesh.n2dn), np.nan, dtype=np.float32)
+    keep = sysm['keep']
+    res_all, nnan = np.zeros(ntime), 0
+    for bi in range(nblock):
+        t0, t1 = bi*nt_block, min((bi+1)*nt_block, ntime)
+
+        #_______________________________________________________________________
+        # load (U, V) of this block into memory: elem as last dimension -->
+        # (nt, nelem). .values triggers the (dask parallel) loading, time mean
+        # and vertical integration of the input for this block only; the FE
+        # part below is plain numpy, since the elliptic solve couples all nodes
+        # globally and cannot work chunk by chunk in the horizontal
+        if do_time: dsel = data[[vnameu, vnamev]].isel(time=slice(t0, t1))
+        else      : dsel = data[[vnameu, vnamev]]
+        U = np.asarray(dsel[vnameu].transpose(..., 'elem').values, dtype=np.float64)
+        V = np.asarray(dsel[vnamev].transpose(..., 'elem').values, dtype=np.float64)
+        del(dsel)
+        if not do_time: U, V = U[None, :], V[None, :]
+        U, V = U[:, sysm['EM']], V[:, sysm['EM']]
+        nnan_b = np.count_nonzero(~np.isfinite(U) | ~np.isfinite(V))
+        if nnan_b > 0:
+            # depth integrated velocity should be finite on all ocean elements
+            nnan += nnan_b
+            U, V = np.nan_to_num(U, nan=0.0, posinf=0.0, neginf=0.0), np.nan_to_num(V, nan=0.0, posinf=0.0, neginf=0.0)
+
+        #_______________________________________________________________________
+        # right-hand side b_i = sum_e A_e grad(phi_i).(V e_E - U e_N), gE/gN
+        # contain A_e*grad(phi_a).e_E and A_e*grad(phi_a).e_N per element vertex
+        # a, so b needs no 3D vector algebra per data set: every element adds
+        # A_e*(V_e*grad(phi_a).e_E - U_e*grad(phi_a).e_N) to its three nodes
+        # (np.add.at: unbuffered scatter-add, nodes are shared by elements)
+        nt  = t1 - t0
+        rhs = np.zeros((nnod, nt))
+        for a in range(3):
+            np.add.at(rhs, sysm['tl'][:, a], (V*sysm['gE'][a][None, :] - U*sysm['gN'][a][None, :]).T)
+        del(U, V)
+
+        #_______________________________________________________________________
+        # solve K_r psi_r = b_r for all time steps of the block (columns of
+        # rhs); K_r is K without the rows/columns of the pinned reference
+        # node(s), which keep psi = 0. The pinned rows of b are dropped: they
+        # carry the flux balance of the reference node, which is fulfilled by
+        # the remaining equations up to the divergent part of (U, V)
+        x = np.zeros((nnod, nt))
+        if sysm['LU'] is not None:
+            x[keep, :] = sysm['LU'].solve(np.ascontiguousarray(rhs[keep, :]))
+        else:
+            Kr, Mi = sysm['Kr'], sysm['Mi']
+            for ti in range(nt):
+                try   : xi, info = spl.cg(Kr, rhs[keep, ti], rtol=cg_rtol, atol=0.0, M=Mi, maxiter=20000)
+                except TypeError: # scipy < 1.12
+                        xi, info = spl.cg(Kr, rhs[keep, ti], tol =cg_rtol, atol=0.0, M=Mi, maxiter=20000)
+                if info != 0: print(f' --> warning: cg not converged at time {t0+ti}, info={info}')
+                x[keep, ti] = xi
+        # relative residual of the full system incl. pinned rows (the pinned
+        # rows show how far (U, V) is from divergence free at the pin)
+        res_all[t0:t1] = np.linalg.norm(sysm['K']@x - rhs, axis=0)/np.maximum(np.linalg.norm(rhs, axis=0), 1e-300)
+
+        #_______________________________________________________________________
+        # psi on all nodes [Sv], NaN outside the domain
+        psi[t0:t1, sysm['nodes']] = (x*inSv).T
+        del(rhs, x)
+
+    if nnan > 0: print(f' --> warning: {nnan} non-finite (U, V) values in the domain set to 0')
+    if do_info:
+        print(' --> rel. residual |K psi - b|/|b| (incl. pinned rows): {:s}'.format(
+              ' '.join(f'{r:.1e}' for r in res_all[:min(ntime, 6)]) + (' ...' if ntime > 6 else '')
+              + (f', max {res_all.max():.1e}' if ntime > 6 else '')))
+    if not do_time: psi = psi[0, :]
+
+    #___________________________________________________________________________
+    # define variable attributes, same as calc_hbarstreamf_dask
+    vattr['long_name' ]= 'Horizontal. Barotropic \n Streamfunction'
+    vattr['short_name']= 'Horiz. Barotr. Streamf.'
+    vattr['units'     ]= 'Sv'
+    vattr['method'    ]= 'P1 FE least squares, psi=0 at lon={:.2f}, lat={:.2f}'.format(*sysm['ref_lonlat'])
+
+    data_vars, coords = dict(), dict()
+    dim_n = ['time', 'nod2'] if do_time else ['nod2']
+    if do_time: coords['time'] = (['time'], data['time'].data)
+    coords['lon'] = (['nod2'], mesh.n_x.astype('float32'))
+    coords['lat'] = (['nod2'], mesh.n_y.astype('float32'))
+    data_vars['hbstreamf'] = (dim_n, psi, vattr)
+    hbstreamf = xr.Dataset(data_vars=data_vars, coords=coords, attrs=gattr)
+    del(data_vars, coords)
+    if do_info: print(' --> total elasped time: {:3.3f} min.'.format((time.time()-ts)/60))
+
+    #___________________________________________________________________________
+    return(hbstreamf)
+
+
+
+#
+#
+#_______________________________________________________________________________
+def _calc_hbarstreamf_fem_system(mesh, box, ref_lonlat, ref_coast, solver, do_cache, do_info):
+    """
+    --> assemble (and cache) the P1 least-squares system of calc_hbarstreamf_fem
+        on the sphere in 3D Cartesian coordinates::
+
+            P = R (cos(lat) cos(lon), cos(lat) sin(lon), sin(lat))
+            N = (p1-p0) x (p2-p0), 2A = |N|, n = N/|N|
+            grad(phi_0) = n x (p2-p1)/2A,  grad(phi_1) = n x (p0-p2)/2A,
+            grad(phi_2) = n x (p1-p0)/2A
+
+    Returns:
+
+        :sysm:  dict with domain element mask EM, domain nodes, local element
+                connectivity tl, A*grad(phi).e_E (gE) and A*grad(phi).e_N (gN),
+                full matrix K, keep mask (not pinned), LU factorisation (or
+                Kr and Jacobi preconditioner Mi for solver='cg'), ref_lonlat
+                of the chosen reference node
+    ____________________________________________________________________________
+    """
+    import hashlib
+    import scipy.sparse        as sp
+    import scipy.sparse.linalg as spl
+    from scipy.sparse.csgraph import connected_components
+    from .sub_mesh import R_earth
+    ts = time.time()
+
+    #___________________________________________________________________________
+    # 3D node positions (sphere of radius R_earth, the FESOM2 value, psi scales
+    # linearly with R) and element centroid lon/lat from the 3D mean (no
+    # cyclic-boundary issue at the dateline, unlike lon/lat averaging)
+    e_i = np.asarray(mesh.e_i, dtype=np.int64)
+    la, lo = np.deg2rad(np.asarray(mesh.n_y, dtype=np.float64)), np.deg2rad(np.asarray(mesh.n_x, dtype=np.float64))
+    Pc  = R_earth*np.c_[np.cos(la)*np.cos(lo), np.cos(la)*np.sin(lo), np.sin(la)]
+    rc  = Pc[e_i[:, 0]] + Pc[e_i[:, 1]] + Pc[e_i[:, 2]]
+    rc /= np.linalg.norm(rc, axis=1)[:, None]
+    clo, cla = np.arctan2(rc[:, 1], rc[:, 0]), np.arcsin(np.clip(rc[:, 2], -1.0, 1.0))
+    del(rc)
+
+    #___________________________________________________________________________
+    # domain element mask
+    if box is None or (isinstance(box, str) and box == 'global'):
+        EM = np.ones(mesh.n2de, dtype=bool)
+    else:
+        EM = np.asarray(do_boxmask(mesh, box, do_elem=True, mesh_x=np.rad2deg(clo), mesh_y=np.rad2deg(cla)), dtype=bool)
+    if not EM.any(): raise ValueError(' --> calc_hbarstreamf_fem: no elements in the domain box')
+
+    #___________________________________________________________________________
+    # check cache
+    key = (str(getattr(mesh, 'path', '')), mesh.n2dn, mesh.n2de, hashlib.sha1(EM.tobytes()).hexdigest(),
+           hashlib.sha1(e_i.tobytes()).hexdigest()[:16], tuple(np.round(np.asarray(ref_lonlat, dtype=float), 6)),
+           bool(ref_coast), solver)
+    if do_cache and key in _hbarstreamf_fem_cache:
+        if do_info: print(' --> use cached FE least-squares system')
+        return(_hbarstreamf_fem_cache[key])
+
+    #___________________________________________________________________________
+    # domain nodes and local connectivity
+    te    = e_i[EM]
+    nodes = np.unique(te)
+    loc   = -np.ones(mesh.n2dn, dtype=np.int64)
+    loc[nodes] = np.arange(nodes.size)
+    tl    = loc[te]
+
+    #___________________________________________________________________________
+    # element geometry: 3D area and gradients of the barycentric basis
+    # (flat triangle in 3D, see theory block above). n x edge rotates the
+    # edge by 90 deg in the element plane, dividing by 2A gives the inward
+    # normal of the opposite edge over the triangle height = grad(phi)
+    p0, p1, p2 = Pc[te[:, 0]], Pc[te[:, 1]], Pc[te[:, 2]]
+    Nv  = np.cross(p1-p0, p2-p0)
+    A2  = np.linalg.norm(Nv, axis=1)
+    Nh  = Nv/A2[:, None]
+    Ae  = 0.5*A2
+    G   = [np.cross(Nh, ed)/A2[:, None] for ed in (p2-p1, p0-p2, p1-p0)]
+    del(Nv, Nh, p0, p1, p2)
+
+    # local east/north unit vectors at the element centroid
+    ceo, cea = clo[EM], cla[EM]
+    EEc = np.c_[-np.sin(ceo), np.cos(ceo), np.zeros(ceo.size)]
+    ENc = np.c_[-np.sin(cea)*np.cos(ceo), -np.sin(cea)*np.sin(ceo), np.cos(cea)]
+    gE  = [Ae*np.einsum('ij,ij->i', G[a], EEc) for a in range(3)]
+    gN  = [Ae*np.einsum('ij,ij->i', G[a], ENc) for a in range(3)]
+
+    #___________________________________________________________________________
+    # stiffness matrix K_ij = sum_e A_e grad(phi_i).grad(phi_j): 3x3 element
+    # matrices scattered into a sparse matrix, csr_matrix sums the duplicate
+    # (row, col) entries of elements sharing a node pair
+    rows, cols, vals = list(), list(), list()
+    for a in range(3):
+        for b in range(3):
+            rows.append(tl[:, a]); cols.append(tl[:, b]); vals.append(Ae*np.einsum('ij,ij->i', G[a], G[b]))
+    K = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(nodes.size, nodes.size))
+    del(rows, cols, vals, G, EEc, ENc)
+
+    #___________________________________________________________________________
+    # reference node: nearest (chord distance) domain node to ref_lonlat,
+    # optionally restricted to coastal nodes (nodes of mesh boundary edges)
+    rla, rlo = np.deg2rad(ref_lonlat[1]), np.deg2rad(ref_lonlat[0])
+    pref     = R_earth*np.array([np.cos(rla)*np.cos(rlo), np.cos(rla)*np.sin(rlo), np.sin(rla)])
+    dist     = np.linalg.norm(Pc[nodes]-pref[None, :], axis=1)
+    if ref_coast:
+        ed  = np.sort(np.vstack([e_i[:, [0, 1]], e_i[:, [1, 2]], e_i[:, [2, 0]]]), axis=1)
+        edk, cnt = np.unique(ed[:, 0]*mesh.n2dn + ed[:, 1], return_counts=True)
+        ecst = edk[cnt == 1]
+        iscoast = np.zeros(mesh.n2dn, dtype=bool)
+        iscoast[ecst//mesh.n2dn] = True
+        iscoast[ecst %mesh.n2dn] = True
+        del(ed, edk, cnt, ecst)
+        if iscoast[nodes].any(): dist = np.where(iscoast[nodes], dist, np.inf)
+        else                   : print(' --> warning: no coastal node in the domain, use nearest node as reference')
+    iref = int(np.argmin(dist))
+
+    #___________________________________________________________________________
+    # K is singular by one constant per connected piece (natural BC everywhere).
+    # A box cut can isolate small pieces (e.g. north of 60N on CORE2: Baltic,
+    # bays in Alaska and Okhotsk, 7 pieces). Without own pin these would stay
+    # singular, so: pin one node per connected piece (the piece of the reference
+    # node at iref, every other piece at its node nearest to ref_lonlat)
+    ncomp, lab = connected_components(K, directed=False)
+    pin = [iref]
+    if ncomp > 1:
+        dist_all = np.linalg.norm(Pc[nodes]-pref[None, :], axis=1)
+        for ci in range(ncomp):
+            if ci == lab[iref]: continue
+            idx = np.where(lab == ci)[0]
+            pin.append(int(idx[np.argmin(dist_all[idx])]))
+        print(f' --> warning: domain consists of {ncomp} disconnected pieces, psi=0 is set separately in each piece')
+    keep = np.ones(nodes.size, dtype=bool)
+    keep[pin] = False
+
+    #___________________________________________________________________________
+    # factorise the reduced system
+    Kr = K[keep][:, keep].tocsc()
+    LU, Mi = None, None
+    if solver == 'splu':
+        LU = spl.splu(Kr)
+        Kr = None
+    elif solver == 'cg':
+        Kr = Kr.tocsr()
+        Mi = sp.diags(1.0/Kr.diagonal())
+    else:
+        raise ValueError(f' --> calc_hbarstreamf_fem: solver={solver} not supported, use splu or cg')
+
+    sysm = dict({'EM':EM, 'nodes':nodes, 'tl':tl, 'gE':gE, 'gN':gN, 'K':K, 'keep':keep, 'LU':LU, 'Kr':Kr, 'Mi':Mi,
+                 'ref_lonlat':(float(mesh.n_x[nodes[iref]]), float(mesh.n_y[nodes[iref]])), 'ncomp':ncomp,
+                 'Ae':Ae})
+    if do_info:
+        print(' --> FE least-squares system: {:d} elem, {:d} nodes, {:d} piece(s), ref. node {:d} at lon={:.2f}, lat={:.2f}, {:.1f} s'.format(
+              int(EM.sum()), nodes.size, ncomp, int(nodes[iref]), *sysm['ref_lonlat'], time.time()-ts))
+    if do_cache: _hbarstreamf_fem_cache[key] = sysm
+    return(sysm)
